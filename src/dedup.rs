@@ -1,40 +1,53 @@
 use crate::Candidate;
 
-// If a slot was visited once, the corresponding full ID occurred once too.
-// Resolve every collision (including true duplicates) using the original keys.
-pub fn winners(records: &[Candidate], mut emit: impl FnMut(&Candidate)) {
-    if records.is_empty() {
-        return;
-    }
-    let words = records.len().div_ceil(8).next_power_of_two();
-    let shift = 58 - words.trailing_zeros();
-    let slot = |id: u64| {
-        // The first eight hash bits have already selected the partition.
-        let hash = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(8);
-        let index = (hash >> shift) as usize;
-        (index / 64, 1u64 << (index % 64))
-    };
-    let mut seen = vec![0u64; words];
-    let mut repeated = vec![0u64; words];
-    for record in records {
-        let (word, bit) = slot(record.id);
-        repeated[word] |= seen[word] & bit;
-        seen[word] |= bit;
-    }
+#[derive(Default)]
+pub struct DedupState {
+    seen: Vec<u64>,
+    repeated: Vec<u64>,
+    unresolved: Vec<Candidate>,
+}
 
-    let mut unresolved = Vec::new();
-    for record in records {
-        let (word, bit) = slot(record.id);
-        if repeated[word] & bit == 0 {
-            emit(record);
-        } else {
-            unresolved.push(*record);
+impl DedupState {
+    pub fn winners(&mut self, records: &[Candidate], mut emit: impl FnMut(&Candidate)) {
+        if records.is_empty() {
+            return;
+        }
+        let words = records.len().div_ceil(4).next_power_of_two();
+        let shift = 58 - words.trailing_zeros();
+        let slot = |id: u64| {
+            let hash = id.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(8);
+            let index = (hash >> shift) as usize;
+            (index >> 6, 1u64 << (index & 63))
+        };
+        self.seen.clear();
+        self.seen.resize(words, 0);
+        self.repeated.clear();
+        self.repeated.resize(words, 0);
+        for record in records {
+            let (word, bit) = slot(record.id);
+            self.repeated[word] |= self.seen[word] & bit;
+            self.seen[word] |= bit;
+        }
+
+        self.unresolved.clear();
+        for record in records {
+            let (word, bit) = slot(record.id);
+            if self.repeated[word] & bit == 0 {
+                emit(record);
+            } else {
+                self.unresolved.push(*record);
+            }
+        }
+        self.unresolved.sort_unstable_by_key(|record| record.id);
+        for copies in self.unresolved.chunk_by(|a, b| a.id == b.id) {
+            emit(copies.iter().min_by_key(|record| record.ingest).unwrap());
         }
     }
-    unresolved.sort_unstable_by_key(|record| record.id);
-    for copies in unresolved.chunk_by(|a, b| a.id == b.id) {
-        emit(copies.iter().min_by_key(|record| record.ingest).unwrap());
-    }
+}
+
+#[allow(dead_code)]
+pub fn winners(records: &[Candidate], emit: impl FnMut(&Candidate)) {
+    DedupState::default().winners(records, emit);
 }
 
 #[cfg(test)]

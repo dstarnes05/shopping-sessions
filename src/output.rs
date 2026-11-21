@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fs,
     path::Path,
     sync::Arc,
@@ -105,31 +104,31 @@ impl UserWriter {
         Ok(Self {
             parquet_time: started.elapsed(),
             writer,
-            ids: Vec::new(),
-            days: Vec::new(),
-            sessions: Vec::new(),
-            events: Vec::new(),
-            revenue: Vec::new(),
-            categories: Vec::new(),
-            category_levels: Vec::new(),
+            ids: Vec::with_capacity(32_768),
+            days: Vec::with_capacity(32_768),
+            sessions: Vec::with_capacity(32_768),
+            events: Vec::with_capacity(32_768),
+            revenue: Vec::with_capacity(32_768),
+            categories: Vec::with_capacity(32_768),
+            category_levels: Vec::with_capacity(32_768),
         })
     }
 
     pub fn push(
         &mut self,
-        user: &[u8],
+        user: ByteArray,
         day: i32,
         totals: UserDay,
-        category: Option<&[u8]>,
+        category: Option<ByteArray>,
     ) -> Result<()> {
-        self.ids.push(ByteArray::from(user.to_vec()));
+        self.ids.push(user);
         self.days.push(day);
         self.sessions.push(totals.sessions);
         self.events.push(totals.events);
         self.revenue.push(totals.revenue);
         self.category_levels.push(i16::from(category.is_some()));
         if let Some(category) = category {
-            self.categories.push(ByteArray::from(category.to_vec()));
+            self.categories.push(category);
         }
         if self.ids.len() >= 32_768 {
             self.flush()?;
@@ -175,24 +174,41 @@ impl UserWriter {
 pub fn write_campaigns(
     destination: &Path,
     campaigns: &[(&[u8], &[u8])],
-    totals: HashMap<(usize, i32), CampaignDay>,
+    totals: &[CampaignDay],
+    day_start: i32,
+    num_days: usize,
 ) -> Result<()> {
     let directory = destination.join("campaign_daily");
     fs::create_dir_all(&directory)?;
     let mut writer = writer(&directory.join("part-000.parquet"), CAMPAIGN_SCHEMA)?;
-    if !totals.is_empty() {
-        let (mut ids, mut channels, mut days) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut sessions, mut purchasing, mut revenue, mut assists) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for ((campaign, day), values) in totals {
-            let (id, channel) = campaigns[campaign];
-            ids.push(ByteArray::from(id.to_vec()));
-            channels.push(ByteArray::from(channel.to_vec()));
-            days.push(day);
-            sessions.push(values.sessions);
-            purchasing.push(values.purchasing);
-            revenue.push(values.revenue);
-            assists.push(values.assists);
+    let stride = campaigns.len();
+    let has_data = totals.iter().any(|c| c.sessions > 0 || c.assists > 0);
+    if has_data {
+        let campaign_ids: Vec<ByteArray> = campaigns.iter().map(|&(id, _)| ByteArray::from(id)).collect();
+        let campaign_channels: Vec<ByteArray> = campaigns.iter().map(|&(_, ch)| ByteArray::from(ch)).collect();
+        let mut ids = Vec::new();
+        let mut channels = Vec::new();
+        let mut days = Vec::new();
+        let mut sessions = Vec::new();
+        let mut purchasing = Vec::new();
+        let mut revenue = Vec::new();
+        let mut assists = Vec::new();
+
+        for day_idx in 0..num_days {
+            let day = day_start + day_idx as i32;
+            let base = day_idx * stride;
+            for (campaign, &values) in totals[base..base + stride].iter().enumerate() {
+                if values.sessions == 0 && values.assists == 0 {
+                    continue;
+                }
+                ids.push(campaign_ids[campaign].clone());
+                channels.push(campaign_channels[campaign].clone());
+                days.push(day);
+                sessions.push(values.sessions);
+                purchasing.push(values.purchasing);
+                revenue.push(values.revenue);
+                assists.push(values.assists);
+            }
         }
         write_group(
             &mut writer,

@@ -6,7 +6,6 @@ mod input;
 mod output;
 
 use std::{
-    collections::HashMap,
     env,
     error::Error,
     fs,
@@ -228,7 +227,9 @@ fn summarize(
     clicks: &[Click],
     organic: usize,
     active: &mut ActiveCampaigns,
-    campaign_days: &mut AHashMap<i32, Vec<CampaignDay>>,
+    campaigns: &mut [CampaignDay],
+    day_start: i32,
+    stride: usize,
 ) -> Vec<(i32, UserDay)> {
     events.sort_unstable_by_key(|event| event.time);
     let mut user_days = Vec::<(i32, UserDay)>::new();
@@ -293,15 +294,14 @@ fn summarize(
         } else {
             organic
         };
-        let campaigns = campaign_days
-            .entry(day)
-            .or_insert_with(|| vec![CampaignDay::default(); organic + 1]);
-        let totals = &mut campaigns[credited];
+        let day_offset = (day - day_start) as usize;
+        let base = day_offset * stride;
+        let totals = &mut campaigns[base + credited];
         totals.sessions += 1;
         totals.purchasing += i64::from(revenue > 0);
         totals.revenue += revenue;
         for &campaign in &active.ids {
-            campaigns[campaign].assists += 1;
+            campaigns[base + campaign].assists += 1;
         }
     }
     user_days
@@ -347,6 +347,10 @@ fn main() -> Result<()> {
     categories.sort_unstable();
     categories.dedup();
     let unknown = categories.binary_search(&b"unknown".as_slice()).unwrap() as u32;
+    let category_byte_arrays: Vec<parquet::data_type::ByteArray> = categories
+        .iter()
+        .map(|&cat| parquet::data_type::ByteArray::from(cat))
+        .collect();
     let products = rows(&products_raw)
         .map(|[id, category]| {
             (
@@ -431,10 +435,10 @@ fn main() -> Result<()> {
     let grouping_started = Instant::now();
     let events: Vec<Mutex<Vec<(u64, Event)>>> = partitions();
     candidates.into_par_iter().for_each_init(
-        || vec![Vec::<(u64, Event)>::new(); SHARDS],
-        |batches, partition| {
+        || (vec![Vec::<(u64, Event)>::new(); SHARDS], dedup::DedupState::default()),
+        |(batches, dedup_state), partition| {
             let records = partition.into_inner().unwrap();
-            dedup::winners(&records, |winner| {
+            dedup_state.winners(&records, |winner| {
                 if winner.event.time != i64::MIN {
                     let user = canonical(winner.user);
                     batches[shard(user)].push((user, winner.event));
@@ -452,6 +456,7 @@ fn main() -> Result<()> {
         grouping_started.elapsed()
     );
 
+    let click_started = Instant::now();
     let click_ids = ids::Ids::new(b'k');
     let clicks: Vec<Mutex<Vec<(u64, Click)>>> = partitions();
     input::scan_chunks_init(
@@ -488,6 +493,7 @@ fn main() -> Result<()> {
             }
         },
     )?;
+    eprintln!("Click scanning: {:.2?}", click_started.elapsed());
     let output_started = Instant::now();
 
     fs::create_dir_all(destination.join("user_daily"))?;
@@ -500,27 +506,42 @@ fn main() -> Result<()> {
     let session_us = AtomicU64::new(0);
     let row_output_us = AtomicU64::new(0);
     let parquet_us = AtomicU64::new(0);
-    let totals: Vec<AHashMap<i32, Vec<CampaignDay>>> = pairs
+    let day_start = window.0.div_euclid(DAY) as i32;
+    let day_end = if window.1 > window.0 {
+        ((window.1 - 1).div_euclid(DAY)) as i32
+    } else {
+        day_start - 1
+    };
+    let num_days = ((day_end - day_start + 1).max(0)) as usize;
+    let stride = organic + 1;
+
+    let totals: Vec<Vec<CampaignDay>> = pairs
         .into_par_iter()
         .chunks(PARTITIONS_PER_FILE)
         .enumerate()
         .map(|(index, partitions)| -> Result<_> {
             let profile_started = profile.then(Instant::now);
             let mut writing = Duration::ZERO;
-            let mut campaign_days = AHashMap::new();
+            let mut campaign_grid = vec![CampaignDay::default(); num_days * stride];
             let mut active = ActiveCampaigns::new(organic);
             if index != 0 && partitions.iter().all(|(events, _)| events.is_empty()) {
-                return Ok(campaign_days);
+                return Ok(campaign_grid);
             }
             let mut writer = output::UserWriter::new(&destination, index)?;
             if let Some(start) = profile_started {
                 writing += start.elapsed();
             }
+            let mut slots = AHashMap::<u64, usize>::new();
+            let mut people = Vec::<(u64, usize, Vec<Click>)>::new();
+            let mut ends = Vec::new();
+            let mut sorted = Vec::new();
+
             for (mut event_records, click_records) in partitions {
-                // Count each person's records, then scatter into one contiguous event
-                // buffer. Replacing each key with its slot avoids a second hash lookup.
-                let mut slots = AHashMap::<u64, usize>::new();
-                let mut people = Vec::<(u64, usize, Vec<Click>)>::new();
+                slots.clear();
+                people.clear();
+                ends.clear();
+                sorted.clear();
+
                 for (key, _) in event_records.iter_mut() {
                     let slot = *slots.entry(*key).or_insert_with(|| {
                         people.push((*key, 0, Vec::new()));
@@ -534,28 +555,25 @@ fn main() -> Result<()> {
                         people[slot].2.push(click);
                     }
                 }
-                let mut ends = Vec::with_capacity(people.len());
+                ends.reserve_exact(people.len());
                 let mut offset = 0;
                 for (_, count, _) in &people {
                     ends.push(offset);
                     offset += count;
                 }
-                let mut sorted = vec![
-                    Event {
-                        time: 0,
-                        revenue: 0,
-                        category: 0
-                    };
-                    offset
-                ];
+                sorted.reserve_exact(offset);
+                unsafe {
+                    sorted.set_len(offset);
+                }
+
                 for (slot, event) in event_records {
                     let cursor = &mut ends[slot as usize];
                     sorted[*cursor] = event;
                     *cursor += 1;
                 }
                 let mut start = 0;
-                for ((user_id, _, mut clicks), end) in people.into_iter().zip(ends) {
-                    let user = users.decode(user_id);
+                for ((user_id, _, mut clicks), end) in people.drain(..).zip(&ends) {
+                    let user = users.decode_byte_array(user_id);
                     clicks.sort_unstable_by(|a, b| {
                         a.time
                             .cmp(&b.time)
@@ -563,27 +581,29 @@ fn main() -> Result<()> {
                     });
                     clicks.dedup_by(|a, b| a.id == b.id);
                     let days = summarize(
-                        &mut sorted[start..end],
+                        &mut sorted[start..*end],
                         &clicks,
                         organic,
                         &mut active,
-                        &mut campaign_days,
+                        &mut campaign_grid,
+                        day_start,
+                        stride,
                     );
-                    start = end;
+                    start = *end;
                     let write_started = profile.then(Instant::now);
                     for (day, daily) in days {
                         let top = if daily.revenue == 0 {
                             None
                         } else if daily.category_totals.is_empty() {
-                            Some(categories[daily.single_category as usize])
+                            Some(category_byte_arrays[daily.single_category as usize].clone())
                         } else {
                             daily
                                 .category_totals
                                 .iter()
                                 .max_by(|(a, x), (b, y)| x.cmp(y).then_with(|| b.cmp(a)))
-                                .map(|&(c, _)| categories[c as usize])
+                                .map(|&(c, _)| category_byte_arrays[c as usize].clone())
                         };
-                        writer.push(&user, day, daily, top)?;
+                        writer.push(user.clone(), day, daily, top)?;
                     }
                     if let Some(start) = write_started {
                         writing += start.elapsed();
@@ -601,27 +621,21 @@ fn main() -> Result<()> {
                 row_output_us.fetch_add(writing.as_micros() as u64, Ordering::Relaxed);
                 parquet_us.fetch_add(parquet_time.as_micros() as u64, Ordering::Relaxed);
             }
-            Ok(campaign_days)
+            Ok(campaign_grid)
         })
         .collect::<Result<_>>()?;
 
-    let mut daily = HashMap::<(usize, i32), CampaignDay>::new();
-    for totals in totals {
-        for (day, campaigns) in totals {
-            for (campaign, values) in campaigns.into_iter().enumerate() {
-                if values.sessions == 0 && values.assists == 0 {
-                    continue;
-                }
-                let combined = daily.entry((campaign, day)).or_default();
-                combined.sessions += values.sessions;
-                combined.purchasing += values.purchasing;
-                combined.revenue += values.revenue;
-                combined.assists += values.assists;
-            }
+    let mut combined = vec![CampaignDay::default(); num_days * stride];
+    for grid in totals {
+        for (dest, src) in combined.iter_mut().zip(&grid) {
+            dest.sessions += src.sessions;
+            dest.purchasing += src.purchasing;
+            dest.revenue += src.revenue;
+            dest.assists += src.assists;
         }
     }
     let campaign_started = Instant::now();
-    output::write_campaigns(&destination, &campaigns, daily)?;
+    output::write_campaigns(&destination, &campaigns, &combined, day_start, num_days)?;
     if profile {
         eprintln!("Person grouping and session aggregation: {:.3} worker-s; user row preparation: {:.3} worker-s; user Parquet encode/write: {:.3} worker-s; campaign Parquet: {:.2?} elapsed",
             session_us.load(Ordering::Relaxed) as f64 / 1e6,

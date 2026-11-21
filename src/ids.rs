@@ -59,6 +59,18 @@ impl Ids {
         let len = 1 + name.iter().rposition(|&b| b != 0).unwrap();
         name[..len].into()
     }
+
+    pub fn decode_byte_array(&self, key: u64) -> parquet::data_type::ByteArray {
+        if key & INTERNED != 0 {
+            return parquet::data_type::ByteArray::from(
+                &*self.other.lock().unwrap().1[(key ^ INTERNED) as usize],
+            );
+        }
+        let mut name = [self.prefix; 9];
+        name[1..].copy_from_slice(&key.to_be_bytes());
+        let len = 1 + name.iter().rposition(|&b| b != 0).unwrap();
+        parquet::data_type::ByteArray::from(&name[..len])
+    }
 }
 
 #[cfg(test)]
