@@ -1,4 +1,5 @@
 /target/
+/training/generator/target/
 /dev/
 /out/
 /dev-answer/

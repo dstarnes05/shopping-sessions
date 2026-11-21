@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use input::{decimal, files, rows, scan_chunks, timestamp, DAY, WEEK};
+use input::{decimal, files, rows, timestamp, DAY, WEEK};
 use rayon::prelude::*;
 
 type Bytes = Box<[u8]>;
@@ -101,6 +101,7 @@ struct Event {
     category: u32,
 }
 
+#[derive(Clone, Copy)]
 struct Click {
     time: i64,
     campaign: usize,
@@ -112,7 +113,8 @@ struct UserDay {
     sessions: i64,
     events: i64,
     revenue: i64,
-    categories: HashMap<u32, i64>,
+    single_category: u32,
+    category_totals: Vec<(u32, i64)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,14 +146,6 @@ fn partitions<T>() -> Vec<Mutex<Vec<T>>> {
     (0..SHARDS).map(|_| Mutex::new(Vec::new())).collect()
 }
 
-fn publish_batches<T>(batches: Vec<Vec<T>>, partitions: &[Mutex<Vec<Vec<T>>>]) {
-    for (batch, destination) in batches.into_iter().zip(partitions) {
-        if !batch.is_empty() {
-            destination.lock().unwrap().push(batch);
-        }
-    }
-}
-
 fn validate_event(
     dates: &mut input::Dates,
     values: [&[u8]; 7],
@@ -165,7 +159,7 @@ fn validate_event(
         return None;
     }
     let time = dates.parse(time)?;
-    if !(window.0..window.1).contains(&time) || ingest - time > DAY {
+    if time < window.0 || time >= window.1 || ingest - time > DAY {
         return None;
     }
     let (revenue, category) = match kind {
@@ -262,8 +256,24 @@ fn summarize(
             count += 1;
             if event.revenue != 0 {
                 let price = i64::from(event.revenue);
+                if daily.category_totals.is_empty() {
+                    if daily.revenue + revenue == 0 {
+                        daily.single_category = event.category;
+                    } else if event.category != daily.single_category {
+                        let prev = daily.revenue + revenue;
+                        daily.category_totals.push((daily.single_category, prev));
+                        daily.category_totals.push((event.category, price));
+                    }
+                } else if let Some(entry) = daily
+                    .category_totals
+                    .iter_mut()
+                    .find(|(c, _)| *c == event.category)
+                {
+                    entry.1 += price;
+                } else {
+                    daily.category_totals.push((event.category, price));
+                }
                 revenue += price;
-                *daily.categories.entry(event.category).or_default() += price;
             }
         }
         remaining = &remaining[count..];
@@ -358,47 +368,58 @@ fn main() -> Result<()> {
         .collect();
 
     let event_ids = ids::Ids::new(b'e');
-    let candidates: Vec<Mutex<Vec<Vec<Candidate>>>> = partitions();
+    let candidates: Vec<Mutex<Vec<Candidate>>> = partitions();
     let ingest_started = Instant::now();
     let event_paths = files(&data.join("events"))?;
     let (aliases, scanned) = rayon::join(
         || load_aliases(&data, &users),
         || {
-            scan_chunks(&event_paths, |chunk| {
-                let mut batches = vec![Vec::new(); SHARDS];
-                let mut dates = input::Dates::default();
-                input::visit_rows::<7>(chunk, |values| {
-                    if values[0].is_empty() {
-                        return;
-                    }
-                    let Some(ingest) = dates.parse(values[3]) else {
-                        return;
-                    };
-                    let id = event_ids.encode(values[0]);
-                    // Invalid winners suppress later copies. No accepted timestamp can
-                    // equal i64::MIN under the supported timestamp grammar.
-                    let (user, event) = match validate_event(
-                        &mut dates, values, ingest, window, &products, unknown,
-                    ) {
-                        Some(event) => (users.encode(values[1]), event),
-                        None => (
-                            0,
-                            Event {
-                                time: i64::MIN,
-                                revenue: 0,
-                                category: 0,
-                            },
-                        ),
-                    };
-                    batches[shard(id)].push(Candidate {
-                        id,
-                        ingest,
-                        user,
-                        event,
+            input::scan_chunks_init(
+                &event_paths,
+                || {
+                    (
+                        vec![Vec::<Candidate>::new(); SHARDS],
+                        input::Dates::default(),
+                    )
+                },
+                |(batches, dates), chunk| {
+                    input::visit_rows::<7>(chunk, |values| {
+                        if values[0].is_empty() {
+                            return;
+                        }
+                        let Some(ingest) = dates.parse_f1(values[3]) else {
+                            return;
+                        };
+                        let id = event_ids.encode(values[0]);
+                        // Invalid winners suppress later copies. No accepted timestamp can
+                        // equal i64::MIN under the supported timestamp grammar.
+                        let (user, event) =
+                            match validate_event(dates, values, ingest, window, &products, unknown)
+                            {
+                                Some(event) => (users.encode(values[1]), event),
+                                None => (
+                                    0,
+                                    Event {
+                                        time: i64::MIN,
+                                        revenue: 0,
+                                        category: 0,
+                                    },
+                                ),
+                            };
+                        batches[shard(id)].push(Candidate {
+                            id,
+                            ingest,
+                            user,
+                            event,
+                        });
                     });
-                });
-                publish_batches(batches, &candidates);
-            })
+                    for (batch, dest) in batches.iter_mut().zip(&candidates) {
+                        if !batch.is_empty() {
+                            dest.lock().unwrap().append(batch);
+                        }
+                    }
+                },
+            )
         },
     );
     scanned?;
@@ -408,53 +429,65 @@ fn main() -> Result<()> {
     drop(event_ids);
 
     let grouping_started = Instant::now();
-    let events = partitions();
-    candidates.into_par_iter().for_each(|partition| {
-        let chunks = partition.into_inner().unwrap();
-        let mut batches = vec![Vec::new(); SHARDS];
-        dedup::winners(chunks, |winner| {
-            if winner.event.time != i64::MIN {
-                let user = canonical(winner.user);
-                batches[shard(user)].push((user, winner.event));
+    let events: Vec<Mutex<Vec<(u64, Event)>>> = partitions();
+    candidates.into_par_iter().for_each_init(
+        || vec![Vec::<(u64, Event)>::new(); SHARDS],
+        |batches, partition| {
+            let records = partition.into_inner().unwrap();
+            dedup::winners(&records, |winner| {
+                if winner.event.time != i64::MIN {
+                    let user = canonical(winner.user);
+                    batches[shard(user)].push((user, winner.event));
+                }
+            });
+            for (batch, dest) in batches.iter_mut().zip(&events) {
+                if !batch.is_empty() {
+                    dest.lock().unwrap().append(batch);
+                }
             }
-        });
-        publish_batches(batches, &events);
-    });
+        },
+    );
     eprintln!(
         "Deduplication and event grouping: {:.2?}",
         grouping_started.elapsed()
     );
 
     let click_ids = ids::Ids::new(b'k');
-    let clicks = partitions();
-    scan_chunks(&files(&data.join("clicks"))?, |chunk| {
-        let mut batches: Vec<Vec<_>> = (0..SHARDS).map(|_| Vec::new()).collect();
-        let mut dates = input::Dates::default();
-        input::visit_rows::<4>(chunk, |[id, user, campaign, time]| {
-            if id.is_empty() || user.is_empty() {
-                return;
+    let clicks: Vec<Mutex<Vec<(u64, Click)>>> = partitions();
+    input::scan_chunks_init(
+        &files(&data.join("clicks"))?,
+        || (vec![Vec::new(); SHARDS], input::Dates::default()),
+        |(batches, dates), chunk| {
+            input::visit_rows::<4>(chunk, |[id, user, campaign, time]| {
+                if id.is_empty() || user.is_empty() {
+                    return;
+                }
+                let Some(&campaign) = campaign_ids.get(campaign) else {
+                    return;
+                };
+                let Some(time) = dates.parse(time) else {
+                    return;
+                };
+                if !(window.0 - WEEK..window.1).contains(&time) {
+                    return;
+                }
+                let user = canonical(users.encode(user));
+                batches[shard(user)].push((
+                    user,
+                    Click {
+                        id: click_ids.encode(id),
+                        time,
+                        campaign,
+                    },
+                ));
+            });
+            for (batch, dest) in batches.iter_mut().zip(&clicks) {
+                if !batch.is_empty() {
+                    dest.lock().unwrap().append(batch);
+                }
             }
-            let Some(&campaign) = campaign_ids.get(campaign) else {
-                return;
-            };
-            let Some(time) = dates.parse(time) else {
-                return;
-            };
-            if !(window.0 - WEEK..window.1).contains(&time) {
-                return;
-            }
-            let user = canonical(users.encode(user));
-            batches[shard(user)].push((
-                user,
-                Click {
-                    id: click_ids.encode(id),
-                    time,
-                    campaign,
-                },
-            ));
-        });
-        publish_batches(batches, &clicks);
-    })?;
+        },
+    )?;
     let output_started = Instant::now();
 
     fs::create_dir_all(destination.join("user_daily"))?;
@@ -483,12 +516,12 @@ fn main() -> Result<()> {
             if let Some(start) = profile_started {
                 writing += start.elapsed();
             }
-            for (mut event_batches, clicks) in partitions {
+            for (mut event_records, click_records) in partitions {
                 // Count each person's records, then scatter into one contiguous event
                 // buffer. Replacing each key with its slot avoids a second hash lookup.
                 let mut slots = AHashMap::<u64, usize>::new();
                 let mut people = Vec::<(u64, usize, Vec<Click>)>::new();
-                for (key, _) in event_batches.iter_mut().flatten() {
+                for (key, _) in event_records.iter_mut() {
                     let slot = *slots.entry(*key).or_insert_with(|| {
                         people.push((*key, 0, Vec::new()));
                         people.len() - 1
@@ -496,7 +529,7 @@ fn main() -> Result<()> {
                     people[slot].1 += 1;
                     *key = slot as u64;
                 }
-                for (key, click) in clicks.into_iter().flatten() {
+                for (key, click) in click_records {
                     if let Some(&slot) = slots.get(&key) {
                         people[slot].2.push(click);
                     }
@@ -515,7 +548,7 @@ fn main() -> Result<()> {
                     };
                     offset
                 ];
-                for (slot, event) in event_batches.into_iter().flatten() {
+                for (slot, event) in event_records {
                     let cursor = &mut ends[slot as usize];
                     sorted[*cursor] = event;
                     *cursor += 1;
@@ -539,11 +572,17 @@ fn main() -> Result<()> {
                     start = end;
                     let write_started = profile.then(Instant::now);
                     for (day, daily) in days {
-                        let top = daily
-                            .categories
-                            .iter()
-                            .max_by(|(a, x), (b, y)| x.cmp(y).then_with(|| b.cmp(a)))
-                            .map(|(&category, _)| categories[category as usize]);
+                        let top = if daily.revenue == 0 {
+                            None
+                        } else if daily.category_totals.is_empty() {
+                            Some(categories[daily.single_category as usize])
+                        } else {
+                            daily
+                                .category_totals
+                                .iter()
+                                .max_by(|(a, x), (b, y)| x.cmp(y).then_with(|| b.cmp(a)))
+                                .map(|&(c, _)| categories[c as usize])
+                        };
                         writer.push(&user, day, daily, top)?;
                     }
                     if let Some(start) = write_started {

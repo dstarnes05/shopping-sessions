@@ -132,19 +132,32 @@ fn epoch13(bytes: &[u8]) -> Option<i64> {
     let pairs = (digits.wrapping_mul(10) + (digits >> 8)) & 0x00ff00ff00ff00ff;
     let quads = (pairs.wrapping_mul(100) + (pairs >> 16)) & 0x0000ffff0000ffff;
     let prefix = (quads & 0xffff) * 10000 + (quads >> 32);
-    let mut value = prefix as i64;
-    for &byte in &bytes[8..] {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value * 10 + i64::from(byte - b'0');
+
+    let d8 = bytes[8].wrapping_sub(b'0');
+    let d9 = bytes[9].wrapping_sub(b'0');
+    let d10 = bytes[10].wrapping_sub(b'0');
+    let d11 = bytes[11].wrapping_sub(b'0');
+    let d12 = bytes[12].wrapping_sub(b'0');
+    if d8 > 9 || d9 > 9 || d10 > 9 || d11 > 9 || d12 > 9 {
+        return None;
     }
-    Some(value)
+    let suffix =
+        d8 as i64 * 10000 + d9 as i64 * 1000 + d10 as i64 * 100 + d11 as i64 * 10 + d12 as i64;
+    Some(prefix as i64 * 100_000 + suffix)
 }
 
 const SCAN_CHUNK: u64 = 2 * 1024 * 1024;
 
+#[allow(dead_code)]
 pub fn scan_chunks(paths: &[PathBuf], visit: impl Fn(&[u8]) + Sync) -> crate::Result<()> {
+    scan_chunks_init(paths, || (), |(), chunk| visit(chunk))
+}
+
+pub fn scan_chunks_init<T: Send>(
+    paths: &[PathBuf],
+    init: impl Fn() -> T + Sync + Send,
+    visit: impl Fn(&mut T, &[u8]) + Sync + Send,
+) -> crate::Result<()> {
     use rayon::prelude::*;
 
     let mut maps = Vec::new();
@@ -163,14 +176,16 @@ pub fn scan_chunks(paths: &[PathBuf], visit: impl Fn(&[u8]) + Sync) -> crate::Re
                 .map(move |start| (map, start))
         })
         .collect();
-    chunks.into_par_iter().for_each(|(map, start)| {
-        let end = (start + SCAN_CHUNK as usize).min(map.len());
-        visit(data_range(map, start, end));
-    });
+    chunks
+        .into_par_iter()
+        .for_each_init(init, |state, (map, start)| {
+            let end = (start + SCAN_CHUNK as usize).min(map.len());
+            visit(state, data_range(map, start, end));
+        });
     Ok(())
 }
 
-fn data_range(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+pub fn data_range(bytes: &[u8], start: usize, end: usize) -> &[u8] {
     // Byte zero belongs to the header. Other ranges own lines whose first
     // byte lies inside the range, including a final row without a newline.
     let boundary = |pos: usize| {
@@ -233,8 +248,24 @@ impl Dates {
         if value.len() != 20 || value[19] != b'Z' {
             return timestamp(value);
         }
-        let key: &[u8; 11] = value[..11].try_into().unwrap();
-        let index = (usize::from(key[8]) * 10 + usize::from(key[9])) % 32;
+        self.parse_f1(value)
+    }
+
+    #[inline(always)]
+    pub fn parse_f1(&mut self, value: &[u8]) -> Option<i64> {
+        if value.len() != 20 || value[19] != b'Z' {
+            return None;
+        }
+        let key: &[u8; 11] = value[..11].try_into().ok()?;
+        let d1 = key[8].wrapping_sub(b'0');
+        let d2 = key[9].wrapping_sub(b'0');
+        if d1 > 3 || d2 > 9 {
+            return timestamp(value);
+        }
+        let index = (d1 as usize) * 10 + (d2 as usize);
+        if index >= 32 {
+            return timestamp(value);
+        }
         let midnight = match self.entries[index] {
             Some((date, midnight)) if date == *key => midnight,
             _ => {
@@ -243,26 +274,41 @@ impl Dates {
                 return Some(time);
             }
         };
-        fn pair(a: u8, b: u8) -> Option<i64> {
-            (a.is_ascii_digit() && b.is_ascii_digit())
-                .then(|| i64::from((a - b'0') * 10 + b - b'0'))
-        }
-        if value[13] != b':' || value[16] != b':' {
+
+        let word = u64::from_le_bytes(value[11..19].try_into().ok()?);
+        let diff = word.wrapping_sub(0x3030_3a30_303a_3030);
+        if (diff & 0x0000_ff00_00ff_0000) != 0 {
             return None;
         }
-        let hour = pair(value[11], value[12])?;
-        let minute = pair(value[14], value[15])?;
-        let second = pair(value[17], value[18])?;
-        (hour < 24 && minute < 60 && second < 60)
-            .then(|| midnight + ((hour * 60 + minute) * 60 + second) * 1000)
+        let d0 = (diff & 0xff) as u32;
+        let d1 = ((diff >> 8) & 0xff) as u32;
+        let d3 = ((diff >> 24) & 0xff) as u32;
+        let d4 = ((diff >> 32) & 0xff) as u32;
+        let d6 = ((diff >> 48) & 0xff) as u32;
+        let d7 = ((diff >> 56) & 0xff) as u32;
+        if d0 > 9 || d1 > 9 || d3 > 9 || d4 > 9 || d6 > 9 || d7 > 9 {
+            return None;
+        }
+        let hour = d0 * 10 + d1;
+        let minute = d3 * 10 + d4;
+        let second = d6 * 10 + d7;
+        if hour >= 24 || minute >= 60 || second >= 60 {
+            return None;
+        }
+        Some(midnight + ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1000)
     }
 }
 
 pub fn visit_rows<const N: usize>(chunk: &[u8], visit: impl FnMut([&[u8]; N])) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // The runtime check satisfies visit's target-feature precondition.
-        return unsafe { crate::block::visit(chunk, visit) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            return unsafe { crate::block::visit_avx512(chunk, visit) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // The runtime check satisfies visit's target-feature precondition.
+            return unsafe { crate::block::visit(chunk, visit) };
+        }
     }
     data_rows::<N>(chunk).for_each(visit)
 }
@@ -294,6 +340,19 @@ mod differential {
     #[test]
     fn epoch_digits_match_generic_parser() {
         let mut value = *b"1791071890000";
+        for index in 0..value.len() {
+            let saved = value[index];
+            for byte in 0..=255 {
+                value[index] = byte;
+                assert_eq!(Dates::default().parse(&value), timestamp(&value));
+            }
+            value[index] = saved;
+        }
+    }
+
+    #[test]
+    fn f1_timestamp_matches_generic_parser() {
+        let mut value = *b"2026-10-03T23:58:10Z";
         for index in 0..value.len() {
             let saved = value[index];
             for byte in 0..=255 {

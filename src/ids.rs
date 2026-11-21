@@ -17,26 +17,20 @@ impl Ids {
         }
     }
 
+    #[inline(always)]
     pub fn encode(&self, bytes: &[u8]) -> u64 {
-        if let [prefix, suffix @ ..] = bytes {
-            if let Ok(word) = <[u8; 8]>::try_from(suffix) {
-                if *prefix == self.prefix && word[0] < 128 && word[7] != 0 {
-                    return u64::from_be_bytes(word);
-                }
-            }
-        }
-        // Right-padding preserves byte order. A trailing NUL needs the dictionary
-        // so decoding can distinguish the original suffix from its padding.
-        if bytes.first() == Some(&self.prefix)
-            && bytes.len() >= 2
-            && bytes.len() <= 9
-            && bytes[1] < 128
-            && bytes.last() != Some(&0)
+        let len = bytes.len();
+        if len >= 2 && len <= 9 && bytes[0] == self.prefix && bytes[1] < 128 && bytes[len - 1] != 0
         {
-            let mut packed = [0; 8];
-            packed[..bytes.len() - 1].copy_from_slice(&bytes[1..]);
+            let mut packed = [0u8; 8];
+            packed[..len - 1].copy_from_slice(&bytes[1..]);
             return u64::from_be_bytes(packed);
         }
+        self.encode_slow(bytes)
+    }
+
+    #[cold]
+    fn encode_slow(&self, bytes: &[u8]) -> u64 {
         let mut dictionary = self.other.lock().unwrap();
         let (keys, names) = &mut *dictionary;
         if let Some(&key) = keys.get(bytes) {
